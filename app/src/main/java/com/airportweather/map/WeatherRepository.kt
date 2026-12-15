@@ -35,6 +35,11 @@ data class WeatherSnapshot(val metars: List<METAR>, val tafs: List<TAF>) {
  */
 class WeatherRepository(private val filesDir: File) {
 
+    private companion object {
+        /** METARs older than this are removed from the map instead of shown stale. */
+        const val MAX_METAR_AGE_MINUTES = 180
+    }
+
     private val _snapshot = MutableStateFlow(WeatherSnapshot.EMPTY)
     val snapshot: StateFlow<WeatherSnapshot> = _snapshot.asStateFlow()
 
@@ -43,7 +48,7 @@ class WeatherRepository(private val filesDir: File) {
 
     suspend fun loadCached() = withContext(Dispatchers.IO) {
         _snapshot.value = WeatherSnapshot(
-            metars = loadMetarDataFromCache(filesDir),
+            metars = dropStaleMetars(loadMetarDataFromCache(filesDir)),
             tafs = loadTafDataFromCache(filesDir),
         )
     }
@@ -61,8 +66,14 @@ class WeatherRepository(private val filesDir: File) {
         val freshMetars = downloadMetars()
         val freshTafs = downloadTafs()
 
-        val mergedMetars = merge(baseMetars, freshMetars) { it.stationId }
-        val mergedTafs = merge(baseTafs, freshTafs) { it.stationId }
+        // Merge so stations that report less often than the feed's window don't
+        // blink out between refreshes, then drop anything too old to trust --
+        // otherwise a station that stops reporting keeps its last flight-category
+        // colour on the map forever.
+        val mergedMetars = dropStaleMetars(merge(baseMetars, freshMetars) { it.stationId })
+        // The TAF download is the complete current set, so it replaces the old
+        // one outright; the cache is only kept when the download failed.
+        val mergedTafs = freshTafs.ifEmpty { baseTafs }
 
         saveMetarDataToCache(mergedMetars, filesDir)
         saveTafDataToCache(mergedTafs, filesDir)
@@ -263,6 +274,16 @@ class WeatherRepository(private val filesDir: File) {
             else -> "Unknown"
         }
     }
+
+    /**
+     * Removes METARs observed more than [MAX_METAR_AGE_MINUTES] ago. Rows whose
+     * timestamp can't be parsed are kept (the popup shows "age unknown").
+     */
+    private fun dropStaleMetars(metars: List<METAR>): List<METAR> =
+        metars.filter { metar ->
+            val age = calculateMetarAge(metar.observationTime)
+            age == null || age <= MAX_METAR_AGE_MINUTES
+        }
 
     private inline fun <T> merge(cached: List<T>, fresh: List<T>, keyOf: (T) -> String): List<T> {
         if (fresh.isEmpty()) return cached

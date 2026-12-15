@@ -20,6 +20,15 @@ val apiKey: String = if (localProperties.exists()) {
     throw FileNotFoundException("local.properties file not found.")
 }
 
+// Release signing — lets `./gradlew bundleRelease` sign non-interactively
+// instead of requiring Android Studio's Generate Signed Bundle wizard.
+// Fill in keystore.properties yourself (gitignored, not committed).
+val keystorePropertiesFile = File(rootProject.rootDir, "keystore.properties")
+val keystoreProperties = Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(keystorePropertiesFile.inputStream())
+}
+
 android {
 
     applicationVariants.all {
@@ -47,9 +56,21 @@ android {
         buildConfigField("String", "API_KEY", "\"$apiKey\"")
     }
 
+    signingConfigs {
+        create("release") {
+            if (keystorePropertiesFile.exists()) {
+                storeFile = rootProject.file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             buildConfigField("String", "AVIATIONSTACK_API_KEY", "\"$apiKey\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

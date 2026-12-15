@@ -94,6 +94,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(intervalMinutes * 60 * 1000)
                 if (!isActive) break
                 weatherRepo.refresh()
+                // TFRs can appear with little notice; refresh them on the same
+                // cadence. On failure the repository keeps the previous list.
+                tfrRepo.refresh()
             }
         }
     }

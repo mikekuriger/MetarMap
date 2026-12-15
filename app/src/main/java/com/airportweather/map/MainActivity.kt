@@ -175,11 +175,17 @@ fun calculateDensityAltitude(elevation: Int?, tempC: Double?, altimeter: Double 
     val tempDeviation = tempC - standardTemp
     // Step 4: Calculate density altitude adjustment for temperature
     val tempAdjustment = (120 * tempDeviation)
-    // Step 5: Calculate humidity effect if dewpoint is provided
+    // Step 5: Humidity effect if dewpoint is provided. Moist air is LESS dense,
+    // so humidity always raises density altitude. Model it as the virtual
+    // temperature increase (Tv - T), fed through the same 120 ft/°C rule.
     val humidityAdjustment = if (dewpointC != null) {
-        val actualVaporPressure = 6.11 * 10.0.pow((7.5 * dewpointC) / (237.7 + dewpointC))
-        val vaporPressureEffect = actualVaporPressure * 0.125
-        -vaporPressureEffect
+        val vaporPressureHpa = 6.11 * 10.0.pow((7.5 * dewpointC) / (237.7 + dewpointC))
+        // Station pressure from pressure altitude (standard atmosphere).
+        val stationPressureHpa =
+            1013.25 * (1 - 6.8756e-6 * pressureAlt).coerceAtLeast(0.1).pow(5.2559)
+        val tempK = tempC + 273.15
+        val virtualTempK = tempK / (1 - 0.378 * vaporPressureHpa / stationPressureHpa)
+        120 * (virtualTempK - tempK)
     } else {
         0.0
     }
@@ -261,6 +267,8 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
     // can skip the expensive redraw when the plan hasn't actually changed.
     private var lastRenderedFlightPlan: FlightPlan? = null
     private val tfrPolygonInfo = mutableMapOf<Polygon, MutableList<TFRProperties>>()
+    // The TFR list currently drawn, so the flow collector can skip no-op redraws.
+    private var lastDrawnTfrs: List<TFRFeature>? = null
     private var metarData: List<METAR> = emptyList()
     private var tafData: List<TAF> = emptyList()
     private var currentLayerName: String = "FlightConditions"
@@ -422,6 +430,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
 
     companion object {
         private const val LOCATION_PERMISSION_REQUEST_CODE = 1
+        private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 2
         // const val ACTIVE_SPEED = 10
 
         private const val PREF_CHART_MODE = "chart_mode"
@@ -538,6 +547,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
                 Toast.makeText(this, "Recording started", Toast.LENGTH_SHORT).show()
             }
             recordButton.setColorFilter(if (recorder.isRecording) Color.RED else Color.BLACK)
+            syncRecordingService()
         }
 
 
@@ -785,6 +795,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
         if (::fusedLocationClient.isInitialized && ::locationCallback.isInitialized) {
             fusedLocationClient.removeLocationUpdates(locationCallback)
         }
+        // The recorder dies with the activity, so don't leave the "recording"
+        // notification behind.
+        if (recordingServiceRunning) {
+            TrackRecordingService.stop(this)
+            recordingServiceRunning = false
+        }
         super.onDestroy()
         StratuxManager.disconnectAll()
     }
@@ -910,6 +926,47 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
         }
         return super.onOptionsItemSelected(item)
     }
+
+    // True while TrackRecordingService has been asked to run.
+    private var recordingServiceRunning = false
+
+    /**
+     * Starts/stops the foreground service so it mirrors the recorder's state.
+     * Cheap enough to call on every fix: it only acts when the state changes.
+     * The service is what keeps GPS fixes flowing with the screen off.
+     */
+    private fun syncRecordingService() {
+        val recording = recorder.isRecording
+        if (recording == recordingServiceRunning) return
+        if (recording) {
+            // Android refuses foreground-service starts from the background.
+            // If recording began while we weren't visible, try again on the
+            // next fix after the app comes back.
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+            requestNotificationPermissionIfNeeded()
+            TrackRecordingService.start(this)
+            recordingServiceRunning = true
+        } else {
+            TrackRecordingService.stop(this)
+            recordingServiceRunning = false
+        }
+    }
+
+    /** Android 13+: without this the recording notification is silently hidden. */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            == PackageManager.PERMISSION_GRANTED
+        ) return
+        if (notificationPermissionAsked) return
+        notificationPermissionAsked = true
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            NOTIFICATION_PERMISSION_REQUEST_CODE
+        )
+    }
+    private var notificationPermissionAsked = false
 
     // ✅ Start Location Updates
     private fun requestLocationUpdates() {
@@ -1659,6 +1716,19 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
                 }
             }
         }
+        // TFRs: redraw whenever the repository publishes a new list (launch,
+        // then every auto-refresh). Skips the redraw when the same list is
+        // re-delivered on resume.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.tfrs.collect { features ->
+                    if (::mMap.isInitialized && features !== lastDrawnTfrs) {
+                        lastDrawnTfrs = features
+                        drawTFRPolygons(mMap, features)
+                    }
+                }
+            }
+        }
     }
 
     // Update markers based on visible map area
@@ -1754,12 +1824,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
         DA: ${
             if (metars.elevationM != null && metars.tempC != null && metars.altimeterInHg != null && metars.dewpointC != null) {
                 val elevationFeet = metersToFeet(metars.elevationM)
-                val humidity = calculateHumidity(metars.tempC, metars.dewpointC)
                 calculateDensityAltitude(
                     elevationFeet,
                     metars.tempC,
                     metars.altimeterInHg,
-                    humidity.toDouble()
+                    metars.dewpointC
                 )
             } else {
                 "N/A"
@@ -1797,15 +1866,10 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
     }
 
     // TFR
+    // Kicks off the first download. Drawing happens in observeViewModel's
+    // tfrs collector, which also picks up the periodic auto-refresh.
     private fun loadAndDrawTFR() {
-        lifecycleScope.launch {
-            try {
-                viewModel.refreshTfrs().join()
-                drawTFRPolygons(mMap, viewModel.tfrs.value)
-            } catch (e: Exception) {
-                Log.e("MainActivity", "TFR refresh failed: ${e.message}", e)
-            }
-        }
+        viewModel.refreshTfrs()
     }
 
     private fun drawTFRPolygons(map: GoogleMap, tfrFeatures: List<TFRFeature>) {
@@ -1818,6 +1882,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
             tfrPolygons.forEach { it.remove() }
             tfrPolygons.clear()
         }
+        tfrPolygonInfo.clear()
 
         // Add new polygons based on the TFR features
         for (feature in tfrFeatures) {
@@ -2077,9 +2142,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
                     val type = geometry.getString("type")
 
                     if (type == "Polygon") {
-                        val coordinates =
-                            extractPolygonCoordinates(geometry.getJSONArray("coordinates"))
-                        val polygonOptions = PolygonOptions().addAll(coordinates)
+                        // GeoJSON polygon = outer ring followed by zero or more holes.
+                        val rings = extractPolygonRings(geometry.getJSONArray("coordinates"))
+                        if (rings.isEmpty() || rings.first().isEmpty()) continue
+                        val polygonOptions = PolygonOptions().addAll(rings.first())
+                        rings.drop(1).filter { it.isNotEmpty() }
+                            .forEach { polygonOptions.addHole(it) }
 
                         // Customize polygon style
                         val airspaceTypeCode = properties.optString("TYPE_CODE", "Unknown")
@@ -2129,16 +2197,19 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
         }
     }
 
-    private fun extractPolygonCoordinates(coordinatesArray: JSONArray): List<LatLng> {
-        val points = mutableListOf<LatLng>()
+    /** One list of points per ring: index 0 is the outer boundary, the rest are holes. */
+    private fun extractPolygonRings(coordinatesArray: JSONArray): List<List<LatLng>> {
+        val rings = mutableListOf<List<LatLng>>()
         for (j in 0 until coordinatesArray.length()) {
             val ring = coordinatesArray.getJSONArray(j)
+            val points = ArrayList<LatLng>(ring.length())
             for (k in 0 until ring.length()) {
                 val coord = ring.getJSONArray(k)
                 points.add(LatLng(coord.getDouble(1), coord.getDouble(0)))
             }
+            rings.add(points)
         }
-        return points
+        return rings
     }
 
     private fun toggleAirspace(visible: Boolean) {
@@ -2799,6 +2870,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
         if (recorder.isRecording) updateMapWithTrack()
 
         binding.recordButton.setColorFilter(if (recorder.isRecording) Color.RED else Color.BLACK)
+        syncRecordingService()
 
         // ✅ Flight plan leg advancement
         val flightPlan = FlightPlanHolder.currentPlan
@@ -2963,7 +3035,10 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
                         runOnUiThread {
                             if (isTrafficEnabled) {
                                 trafficMap[target.hex] = target
-                                updateAircraftMarker(target, loc)
+                                // Use the live own-ship position. `loc` is only the fix
+                                // from the moment the socket connected; using it made
+                                // distance / relative altitude / threat colour go stale.
+                                updateAircraftMarker(target, lastKnownUserLocation ?: loc)
                             }
                         }
                     }
@@ -3119,7 +3194,8 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, NavigationView.OnN
 
         val altString = when {
             altDiffHundreds > 0 -> "+$altDiffHundreds"
-            altDiffHundreds < 0 -> "-$altDiffHundreds"
+            // Negative numbers already carry their own minus sign.
+            altDiffHundreds < 0 -> "$altDiffHundreds"
             else -> "same"
         }
 
