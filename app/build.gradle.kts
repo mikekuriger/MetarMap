@@ -1,5 +1,4 @@
 import java.io.File
-import java.io.FileNotFoundException
 import java.util.Properties
 
 plugins {
@@ -11,13 +10,29 @@ plugins {
 }
 
 val localProperties = File(rootProject.rootDir, "local.properties")
-val apiKey: String = if (localProperties.exists()) {
+val apiKey: String? = if (localProperties.exists()) {
     val properties = Properties()
     properties.load(localProperties.inputStream())
-    properties.getProperty("aviationstack_api_key")
-        ?: throw IllegalArgumentException("API key 'aviationstack_api_key' not found in local.properties")
+    properties.getProperty("aviationstack_api_key")?.takeIf { it.isNotBlank() }
 } else {
-    throw FileNotFoundException("local.properties file not found.")
+    null
+}
+
+val verifyAviationStackApiKey = tasks.register("verifyAviationStackApiKey") {
+    doLast {
+        if (apiKey.isNullOrBlank()) {
+            throw GradleException(
+                "AviationStack API key is required to package a release. " +
+                    "Add aviationstack_api_key=<key> to the project root local.properties."
+            )
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == "packageRelease" || name == "bundleRelease") {
+        dependsOn(verifyAviationStackApiKey)
+    }
 }
 
 // Release signing — lets `./gradlew bundleRelease` sign non-interactively
@@ -53,7 +68,7 @@ android {
         versionCode = rootProject.extra["appVersionCode"] as Int
         versionName = rootProject.extra["appVersionName"] as String
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("String", "API_KEY", "\"$apiKey\"")
+        buildConfigField("String", "API_KEY", "\"${apiKey.orEmpty()}\"")
     }
 
     signingConfigs {
@@ -71,7 +86,7 @@ android {
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")
-            buildConfigField("String", "AVIATIONSTACK_API_KEY", "\"$apiKey\"")
+            buildConfigField("String", "AVIATIONSTACK_API_KEY", "\"${apiKey.orEmpty()}\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -88,6 +103,10 @@ android {
     buildFeatures {
         compose = true
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -103,6 +122,7 @@ dependencies {
     implementation(libs.play.services.location)
     implementation(libs.material)
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

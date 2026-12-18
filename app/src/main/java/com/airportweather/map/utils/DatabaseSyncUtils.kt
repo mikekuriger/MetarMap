@@ -3,6 +3,7 @@ package com.airportweather.map.utils
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.system.Os
 import android.util.Log
 import com.airportweather.map.Endpoints
 import kotlinx.coroutines.Dispatchers
@@ -103,21 +104,26 @@ object DatabaseSyncUtils {
                 val expectedHash = dbInfo.getString("sha256")
                 val fileName = "$key.db"
                 val dbFile = context.getDatabasePath(fileName)
-
-                if (dbFile.exists()) dbFile.delete()
-
-                val success = downloadFile(url, dbFile)
-                if (!success) return@withContext false
-
-                val actualHash = getFileSha256(dbFile)
-                val valid = actualHash == expectedHash
-
-                if (!valid) {
-                    Log.e("DBDownload", "Hash mismatch for $key: expected=$expectedHash actual=$actualHash")
-                    dbFile.delete()
+                val databaseDirectory = dbFile.parentFile
+                    ?: throw IllegalStateException("Database path has no parent directory")
+                if (!databaseDirectory.isDirectory &&
+                    !databaseDirectory.mkdirs() &&
+                    !databaseDirectory.isDirectory
+                ) {
+                    throw IllegalStateException("Could not create database directory $databaseDirectory")
                 }
+                val tempFile = File.createTempFile("$fileName.", ".tmp", databaseDirectory)
 
-                return@withContext valid
+                try {
+                    if (!downloadFile(url, tempFile)) return@withContext false
+                    return@withContext installVerifiedDatabase(tempFile, dbFile, expectedHash) { source, destination ->
+                        Os.rename(source.absolutePath, destination.absolutePath)
+                    }
+                } finally {
+                    if (tempFile.exists() && !tempFile.delete()) {
+                        Log.w("DBDownload", "Failed to clean up temporary file ${tempFile.name}")
+                    }
+                }
             } catch (e: Exception) {
                 Log.e("DBDownload", "Exception while downloading $key: ${e.message}")
                 false
@@ -125,9 +131,28 @@ object DatabaseSyncUtils {
         }
     }
 
+    internal fun installVerifiedDatabase(
+        tempFile: File,
+        dbFile: File,
+        expectedHash: String,
+        replaceFile: (File, File) -> Unit
+    ): Boolean {
+        val actualHash = getFileSha256(tempFile)
+        if (actualHash != expectedHash) {
+            Log.e(
+                "DBDownload",
+                "Hash mismatch for ${dbFile.name}: expected=$expectedHash actual=$actualHash"
+            )
+            return false
+        }
+        replaceFile(tempFile, dbFile)
+        return true
+    }
+
     private fun downloadFile(url: String, destination: File): Boolean {
+        var conn: HttpURLConnection? = null
         return try {
-            val conn = URL(url).openConnection() as HttpURLConnection
+            conn = URL(url).openConnection() as HttpURLConnection
             conn.requestMethod = "GET"
             conn.connect()
 
@@ -146,6 +171,8 @@ object DatabaseSyncUtils {
         } catch (e: Exception) {
             Log.e("DBDownload", "Failed to download ${destination.name}: ${e.message}")
             false
+        } finally {
+            conn?.disconnect()
         }
     }
 

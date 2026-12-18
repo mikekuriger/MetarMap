@@ -261,18 +261,40 @@ class WeatherRepository(private val filesDir: File) {
         }
     }
 
-    private fun determineTafConditions(forecast: TAF): String {
-        val visibilityMiles = forecast.visibility?.replace("+", "")?.toDoubleOrNull() ?: 0.0
-        val ceilings = forecast.cloudBase.filterNotNull()
-        val ceiling = if (ceilings.isNotEmpty()) ceilings.minOrNull() ?: Int.MAX_VALUE else Int.MAX_VALUE
+    internal fun determineTafConditions(forecast: TAF): String {
+        val ceilingFt = forecast.skyCover.zip(forecast.cloudBase)
+            .mapNotNull { (cover, base) ->
+                base?.takeIf { cover?.uppercase() in setOf("BKN", "OVC", "VV") }
+            }
+            .minOrNull()
 
-        return when {
-            ceiling > 3000 && visibilityMiles > 5 -> "VFR"
-            ceiling in 1000..3000 || (visibilityMiles in 3.0..5.0) -> "MVFR"
-            ceiling in 500..999 || (visibilityMiles in 1.0..2.9) -> "IFR"
-            ceiling < 500 || visibilityMiles < 1.0 -> "LIFR"
-            else -> "Unknown"
-        }
+        val visibilityMiles = forecast.visibility
+            ?.trim()
+            ?.removeSuffix("+")
+            ?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+
+        val categories = listOfNotNull(
+            ceilingFt?.let { feet ->
+                when {
+                    feet > 3000 -> "VFR"
+                    feet >= 1000 -> "MVFR"
+                    feet >= 500 -> "IFR"
+                    else -> "LIFR"
+                }
+            },
+            visibilityMiles?.let { miles ->
+                when {
+                    miles > 5.0 -> "VFR"
+                    miles >= 3.0 -> "MVFR"
+                    miles >= 1.0 -> "IFR"
+                    else -> "LIFR"
+                }
+            },
+        )
+
+        val severity = mapOf("VFR" to 0, "MVFR" to 1, "IFR" to 2, "LIFR" to 3)
+        return categories.maxByOrNull { severity.getValue(it) } ?: "Unknown"
     }
 
     /**
