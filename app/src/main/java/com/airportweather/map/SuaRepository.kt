@@ -35,20 +35,24 @@ class SuaRepository(
      * was published to [sua].
      */
     suspend fun refresh(): Boolean = withContext(Dispatchers.IO) {
-        val file = getOrDownload() ?: return@withContext false
-        _sua.value = parseGeoJson(file)
+        val parsed = getOrDownload() ?: return@withContext false
+        _sua.value = parsed
         true
     }
 
-    private suspend fun getOrDownload(): File? {
+    private suspend fun getOrDownload(): List<SuaFeature>? {
         val cacheDir = File(filesDir, "geojson").apply { mkdirs() }
         val suaFile = File(cacheDir, "sua.geojson")
 
         if (suaFile.exists() && suaFile.length() > 0 &&
             System.currentTimeMillis() - suaFile.lastModified() < maxAgeMillis
         ) {
-            Log.d("SUA", "Using cached SUA GeoJSON: ${suaFile.length()} bytes")
-            return suaFile
+            try {
+                Log.d("SUA", "Using cached SUA GeoJSON: ${suaFile.length()} bytes")
+                return parseGeoJson(suaFile)
+            } catch (e: IOException) {
+                Log.w("SUA", "Cached SUA GeoJSON is invalid: ${e.message}")
+            }
         }
 
         return try {
@@ -56,48 +60,81 @@ class SuaRepository(
             download(cacheDir)
         } catch (e: IOException) {
             Log.w("SUA", "Failed to download SUA GeoJSON: ${e.message}")
-            if (suaFile.exists() && suaFile.length() > 0) {
-                Log.d("SUA", "Falling back to last cached version")
-                suaFile
-            } else {
-                null
-            }
+            readCached(suaFile)
         }
     }
 
-    private suspend fun download(targetDir: File): File = withContext(Dispatchers.IO) {
+    private fun readCached(file: File): List<SuaFeature>? {
+        if (!file.exists() || file.length() == 0L) return null
+
+        return try {
+            Log.d("SUA", "Falling back to last cached version")
+            parseGeoJson(file)
+        } catch (e: IOException) {
+            Log.w("SUA", "Cached SUA GeoJSON is invalid: ${e.message}")
+            null
+        }
+    }
+
+    private suspend fun download(targetDir: File): List<SuaFeature> = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        var temporaryFile: File? = null
         try {
-            val connection = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
+            val activeConnection = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 15_000
                 readTimeout = 60_000
             }
-            connection.connect()
+            connection = activeConnection
+            activeConnection.connect()
 
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IOException("HTTP error: ${connection.responseCode}")
+            if (activeConnection.responseCode != HttpURLConnection.HTTP_OK) {
+                throw IOException("HTTP error: ${activeConnection.responseCode}")
             }
 
-            val inputStream: InputStream = connection.inputStream
             val outputFile = File(targetDir, "sua.geojson")
-            FileOutputStream(outputFile).use { outputStream ->
-                inputStream.copyTo(outputStream)
+            val downloadFile = File.createTempFile("sua-", ".tmp", targetDir)
+            temporaryFile = downloadFile
+            activeConnection.inputStream.use { inputStream: InputStream ->
+                FileOutputStream(downloadFile).use { outputStream ->
+                    inputStream.copyTo(outputStream)
+                }
+            }
+
+            val parsed = parseGeoJson(downloadFile)
+            if (!downloadFile.renameTo(outputFile)) {
+                throw IOException("Unable to replace cached SUA GeoJSON")
             }
             Log.d("SUA", "Downloaded ${outputFile.length()} bytes")
-            outputFile
+            parsed
         } catch (e: Exception) {
             throw IOException("Error downloading SUA GeoJSON: ${e.message}", e)
+        } finally {
+            temporaryFile?.delete()
+            connection?.disconnect()
         }
     }
 
     private fun parseGeoJson(file: File): List<SuaFeature> {
-        val out = mutableListOf<SuaFeature>()
-        try {
-            val text = file.bufferedReader().use { it.readText() }
-            val root = JSONObject(text)
-            val features = root.getJSONArray("features")
+        val text = try {
+            file.bufferedReader().use { it.readText() }
+        } catch (e: IOException) {
+            throw IOException("Unable to read SUA GeoJSON: ${e.message}", e)
+        }
+        val root = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            throw IOException("Invalid SUA GeoJSON: ${e.message}", e)
+        }
+        if (root.optString("type") != "FeatureCollection") {
+            throw IOException("Invalid SUA GeoJSON: expected a FeatureCollection")
+        }
+        val features = root.optJSONArray("features")
+            ?: throw IOException("Invalid SUA GeoJSON: missing features array")
 
-            for (i in 0 until features.length()) {
+        val out = mutableListOf<SuaFeature>()
+        for (i in 0 until features.length()) {
+            try {
                 val feature = features.getJSONObject(i)
                 val geometry = feature.getJSONObject("geometry")
                 val type = geometry.getString("type")
@@ -127,9 +164,9 @@ class SuaRepository(
                     ),
                     coordinates = parsedRings,
                 )
+            } catch (e: Exception) {
+                Log.w("SUA", "Skipping malformed SUA feature at index $i: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.e("SUA", "Error parsing SUA GeoJSON: ${e.message}", e)
         }
         return out
     }

@@ -29,16 +29,16 @@ class TfrRepository(
     val tfrs: StateFlow<List<TFRFeature>> = _tfrs.asStateFlow()
 
     suspend fun refresh(): Boolean = withContext(Dispatchers.IO) {
-        val file = downloadOrFallback() ?: return@withContext false
-        _tfrs.value = parseGeoJson(file)
+        val parsed = downloadOrFallback() ?: return@withContext false
+        _tfrs.value = parsed
         true
     }
 
     /**
      * Try the network; on any failure, use the cached file if one exists.
-     * Returns null only when both network and cache are unavailable.
+     * Returns null only when both network and cache are unavailable or invalid.
      */
-    private suspend fun downloadOrFallback(): File? {
+    private suspend fun downloadOrFallback(): List<TFRFeature>? {
         val cacheDir = File(filesDir, "geojson").apply { mkdirs() }
         val tfrFile = File(cacheDir, "tfrs.geojson")
 
@@ -47,49 +47,84 @@ class TfrRepository(
             download(cacheDir)
         } catch (e: IOException) {
             Log.w("TFR", "Failed to download TFR GeoJSON: ${e.message}")
-            if (tfrFile.exists() && tfrFile.length() > 0) {
-                Log.d("TFR", "Falling back to cached version (${tfrFile.length()} bytes)")
-                tfrFile
-            } else {
-                Log.w("TFR", "No cached TFR GeoJSON available")
-                null
-            }
+            readCached(tfrFile)
         }
     }
 
-    private suspend fun download(targetDir: File): File = withContext(Dispatchers.IO) {
+    private fun readCached(file: File): List<TFRFeature>? {
+        if (!file.exists() || file.length() == 0L) {
+            Log.w("TFR", "No cached TFR GeoJSON available")
+            return null
+        }
+
+        return try {
+            Log.d("TFR", "Falling back to cached version (${file.length()} bytes)")
+            parseGeoJson(file)
+        } catch (e: IOException) {
+            Log.w("TFR", "Cached TFR GeoJSON is invalid: ${e.message}")
+            null
+        }
+    }
+
+    private suspend fun download(targetDir: File): List<TFRFeature> = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        var temporaryFile: File? = null
         try {
-            val connection = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
+            val activeConnection = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 15_000
                 readTimeout = 30_000
             }
-            connection.connect()
+            connection = activeConnection
+            activeConnection.connect()
 
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IOException("HTTP error: ${connection.responseCode}")
+            if (activeConnection.responseCode != HttpURLConnection.HTTP_OK) {
+                throw IOException("HTTP error: ${activeConnection.responseCode}")
             }
 
-            val inputStream: InputStream = connection.inputStream
             val outputFile = File(targetDir, "tfrs.geojson")
-            FileOutputStream(outputFile).use { outputStream ->
-                inputStream.copyTo(outputStream)
+            val downloadFile = File.createTempFile("tfrs-", ".tmp", targetDir)
+            temporaryFile = downloadFile
+            activeConnection.inputStream.use { inputStream: InputStream ->
+                FileOutputStream(downloadFile).use { outputStream ->
+                    inputStream.copyTo(outputStream)
+                }
+            }
+
+            val parsed = parseGeoJson(downloadFile)
+            if (!downloadFile.renameTo(outputFile)) {
+                throw IOException("Unable to replace cached TFR GeoJSON")
             }
             Log.d("TFR", "Downloaded ${outputFile.length()} bytes")
-            outputFile
+            parsed
         } catch (e: Exception) {
             throw IOException("Error downloading TFR GeoJSON: ${e.message}", e)
+        } finally {
+            temporaryFile?.delete()
+            connection?.disconnect()
         }
     }
 
     private fun parseGeoJson(file: File): List<TFRFeature> {
-        val features = mutableListOf<TFRFeature>()
-        try {
-            val geoJsonString = file.bufferedReader().use { it.readText() }
-            val root = JSONObject(geoJsonString)
-            val featuresArray = root.getJSONArray("features")
+        val geoJsonString = try {
+            file.bufferedReader().use { it.readText() }
+        } catch (e: IOException) {
+            throw IOException("Unable to read TFR GeoJSON: ${e.message}", e)
+        }
+        val root = try {
+            JSONObject(geoJsonString)
+        } catch (e: Exception) {
+            throw IOException("Invalid TFR GeoJSON: ${e.message}", e)
+        }
+        if (root.optString("type") != "FeatureCollection") {
+            throw IOException("Invalid TFR GeoJSON: expected a FeatureCollection")
+        }
+        val featuresArray = root.optJSONArray("features")
+            ?: throw IOException("Invalid TFR GeoJSON: missing features array")
 
-            for (i in 0 until featuresArray.length()) {
+        val features = mutableListOf<TFRFeature>()
+        for (i in 0 until featuresArray.length()) {
+            try {
                 val feature = featuresArray.getJSONObject(i)
                 val geometry = feature.getJSONObject("geometry")
                 val properties = feature.getJSONObject("properties")
@@ -121,9 +156,9 @@ class TfrRepository(
                     facility = properties.optString("facility", "Unknown"),
                 )
                 features.add(TFRFeature(tfrProperties, geometryObj))
+            } catch (e: Exception) {
+                Log.w("TFR", "Skipping malformed TFR feature at index $i: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.e("TFR", "Error parsing TFR GeoJSON: ${e.message}", e)
         }
         return features
     }
